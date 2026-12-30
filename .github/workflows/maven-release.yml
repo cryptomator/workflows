@@ -1,0 +1,249 @@
+name: Maven Release
+
+# Builds, attests and publishes the tagged version of a Maven library, then creates a GitHub prerelease.
+# The version in the pom.xml must already match the tag. Publishing waits for approval in the environment "release" of the calling repository.
+# Call it from a workflow that runs on tag pushes only. See README.md for an example.
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: 'JDK version (Temurin)'
+        required: true
+        type: string
+      runner:
+        description: 'Runner for the jobs that run Maven. Must provide bash'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      jars:
+        description: 'Whitespace-separated globs of the published jars. Multi-module projects list one glob per published module'
+        required: false
+        type: string
+        default: 'target/*.jar'
+      skip-tests:
+        description: 'Skip the tests, for callers that already run them in a preceding job'
+        required: false
+        type: boolean
+        default: false
+      artifact-id:
+        description: 'artifactId shown in the release notes (default: repository name)'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      MAVEN_CENTRAL_USERNAME:
+        required: true
+      MAVEN_CENTRAL_PASSWORD:
+        required: true
+      RELEASES_GPG_PASSPHRASE:
+        required: true
+      RELEASES_GPG_PRIVATE_KEY:
+        required: true
+      CRYPTOBOT_RELEASE_TOKEN:
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+# No job uses a Maven cache: regular builds can write to it, and a release must not depend on their content.
+jobs:
+  build:
+    name: Build and Test
+    runs-on: ${{ inputs.runner }}
+    if: github.repository_owner == 'cryptomator'
+    permissions:
+      contents: read # Required for checkout
+      actions: read # Required to read the release environment
+    outputs:
+      sha256: ${{ steps.checksums.outputs.sha256 }}
+      build-timestamp: ${{ steps.timestamp.outputs.value }}
+    steps:
+      - name: Ensure that a release version is tagged
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != 'tag' || ! "$GITHUB_REF_NAME" =~ ^[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ || "$GITHUB_REF_NAME" == *-SNAPSHOT ]]; then
+            echo "::error::$GITHUB_REF is not the tag of a release version"
+            exit 1
+          fi
+      # GitHub creates a missing environment without any protection, so the release would not wait for an approval
+      - name: Ensure that the release environment requires a reviewer
+        run: |
+          REVIEWERS=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[] | select(.type == "required_reviewers") | .reviewers[]] | length') || REVIEWERS=0
+          if ! [[ "$REVIEWERS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::The environment 'release' of $GITHUB_REPOSITORY is missing, not readable or has no required reviewers"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+      # The commit time is the same in every job and for everyone who rebuilds the tag
+      - name: Determine build timestamp
+        id: timestamp
+        run: echo "value=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      # The version is never changed here: versions:set also writes the current time into the pom.xml, which is part of the jars, so they would differ between jobs
+      - name: Ensure that the project version matches the tag
+        run: |
+          PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
+          if [ "${PROJECT_VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error file=pom.xml::Project version ${PROJECT_VERSION} does not match tag ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+      - name: Build and Test
+        # -DskipTests is omitted rather than set to false, because its mere presence can deactivate Maven profiles
+        run: ./mvnw -B verify $SKIP_TESTS -Dproject.build.outputTimestamp="$BUILD_TIMESTAMP" --no-transfer-progress
+        env:
+          SKIP_TESTS: ${{ inputs.skip-tests && '-DskipTests' || '' }}
+          BUILD_TIMESTAMP: ${{ steps.timestamp.outputs.value }}
+      - name: Calculate checksums
+        id: checksums
+        # $JARS is unquoted to expand the globs. original-*.jar is an unpublished by-product of the shade plugin.
+        run: |
+          SHA256="$(shasum -a 256 $JARS | grep -v '/original-')"
+          {
+            echo 'sha256<<EOF'
+            echo "$SHA256"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+        env:
+          JARS: ${{ inputs.jars }}
+
+  # The environment requires a reviewer and only accepts tags. A single job uses it, so that a release needs one approval.
+  approve:
+    name: Approve Release
+    runs-on: ubuntu-latest
+    needs: [build]
+    environment: release
+    permissions: {}
+    steps:
+      - run: echo "Release of $GITHUB_REF_NAME approved"
+
+  # Separate job, so that no code of the project or its Maven plugins runs with the permission to attest
+  attest:
+    name: Attest
+    runs-on: ubuntu-latest
+    needs: [build, approve]
+    permissions:
+      id-token: write # Required to sign the attestation
+      attestations: write # Required to store the attestation
+      artifact-metadata: write # Required for the attest action
+    steps:
+      - name: Write checksums file
+        run: echo "$SHA256" | sed 's#[^ ]*/##' > SHA256SUMS
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS
+
+  deploy-central:
+    name: Deploy to Maven Central
+    runs-on: ${{ inputs.runner }}
+    needs: [build, attest]
+    permissions:
+      contents: read # Required for checkout
+      id-token: write # Required by projects that also sign with sigstore
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+          server-id: central
+          server-username-env-var: MAVEN_CENTRAL_USERNAME
+          server-password-env-var: MAVEN_CENTRAL_PASSWORD
+          mvn-server-repository-origins: central:https://central.sonatype.com
+      - name: Ensure that a rebuild matches the attested jars
+        run: |
+          ./mvnw -B verify -DskipTests -Dproject.build.outputTimestamp="$BUILD_TIMESTAMP" --no-transfer-progress
+          echo "$SHA256" | shasum -a 256 -c -
+        env:
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build-timestamp }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+      - name: Deploy to Maven Central
+        run: ./mvnw -B clean deploy -DskipTests -Psign,deploy-central -Dproject.build.outputTimestamp="$BUILD_TIMESTAMP" --no-transfer-progress
+        env:
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build-timestamp }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.RELEASES_GPG_PASSPHRASE }}
+          MAVEN_GPG_KEY: ${{ secrets.RELEASES_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_KEY_FINGERPRINT: ${{ vars.RELEASES_GPG_KEY_FINGERPRINT }}
+
+  deploy-github:
+    name: Deploy to GitHub Packages
+    runs-on: ${{ inputs.runner }}
+    needs: [build, attest]
+    permissions:
+      contents: read # Required for checkout
+      packages: write # Required to deploy to GitHub Packages
+      id-token: write # Required by projects that also sign with sigstore
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+      - name: Ensure that a rebuild matches the attested jars
+        run: |
+          ./mvnw -B verify -DskipTests -Dproject.build.outputTimestamp="$BUILD_TIMESTAMP" --no-transfer-progress
+          echo "$SHA256" | shasum -a 256 -c -
+        env:
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build-timestamp }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+      - name: Deploy to GitHub Packages
+        run: ./mvnw -B clean deploy -DskipTests -Psign,deploy-github -Dproject.build.outputTimestamp="$BUILD_TIMESTAMP" --no-transfer-progress
+        env:
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build-timestamp }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.RELEASES_GPG_PASSPHRASE }}
+          MAVEN_GPG_KEY: ${{ secrets.RELEASES_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_KEY_FINGERPRINT: ${{ vars.RELEASES_GPG_KEY_FINGERPRINT }}
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build, deploy-central, deploy-github]
+    permissions: {} # The release is created with the token of the bot
+    steps:
+      - name: Create prerelease
+        run: |
+          {
+            if gh api --silent "repos/$GITHUB_REPOSITORY/contents/CHANGELOG.md?ref=$GITHUB_REF_NAME"; then
+              echo "For a list of all notable changes, read the [changelog]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md)."
+              echo
+            fi
+            cat <<EOF
+          ### Maven Coordinates
+          \`\`\`xml
+          <dependency>
+            <groupId>org.cryptomator</groupId>
+            <artifactId>$ARTIFACT_ID</artifactId>
+            <version>$GITHUB_REF_NAME</version>
+          </dependency>
+          \`\`\`
+
+          ### Artifact Checksums
+          \`\`\`txt
+          $SHA256
+          \`\`\`
+          Built with \`-Dproject.build.outputTimestamp=$BUILD_TIMESTAMP\`.
+          EOF
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes --notes-file "$RUNNER_TEMP/notes.md"
+        env:
+          GH_TOKEN: ${{ secrets.CRYPTOBOT_RELEASE_TOKEN }}
+          ARTIFACT_ID: ${{ inputs.artifact-id || github.event.repository.name }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          BUILD_TIMESTAMP: ${{ needs.build.outputs.build-timestamp }}

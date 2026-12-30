@@ -84,3 +84,40 @@ The attestation is signed by the shared workflow, not by the library's repositor
 ```shell
 gh attestation verify <jar> --repo cryptomator/<library> --signer-repo cryptomator/workflows
 ```
+
+## Dependency Check
+
+[`dependency-check.yml`](.github/workflows/dependency-check.yml) checks the dependencies of a Maven project for known vulnerabilities with [OWASP Dependency-Check](https://github.com/dependency-check/DependencyCheck). If it finds any, it uploads a report. The run itself only fails if it was triggered by a push, e.g. to a release branch.
+
+### Usage
+
+Add `.github/workflows/dependency-check.yml` to the project:
+
+```yaml
+name: OWASP Maven Dependency Check
+on:
+  schedule:
+    - cron: '0 10 * * 0'
+  push:
+    branches:
+      - 'release/**'
+      - 'hotfix/**'
+  workflow_dispatch:
+
+jobs:
+  check-dependencies:
+    permissions:
+      contents: read
+    uses: cryptomator/workflows/.github/workflows/dependency-check.yml@<commit SHA> # <version>
+    with:
+      java-version: 25
+    secrets:
+      nvd-api-key: ${{ secrets.NVD_API_KEY }}
+      sonatype-guide-pat: ${{ secrets.SONATYPE_GUIDE_PAT }}
+```
+
+A `suppression.xml` in the root of the project is used automatically. For a different file, set `suppression-path`; the run fails if that file does not exist. All inputs are described in the workflow file.
+
+### Plugin updates
+
+[`update-dependency-check.yml`](.github/workflows/update-dependency-check.yml) looks for a new version of the plugin once a month and opens a pull request for it.

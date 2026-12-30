@@ -77,10 +77,10 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: 'temurin'
           java-version: ${{ inputs.java-version }}
@@ -139,7 +139,7 @@ jobs:
         run: echo "$SHA256" | sed 's#[^ ]*/##' > SHA256SUMS
         env:
           SHA256: ${{ needs.build.outputs.sha256 }}
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - uses: actions/attest@v4.2.2
         with:
           subject-checksums: SHA256SUMS
 
@@ -151,10 +151,10 @@ jobs:
       contents: read # Required for checkout
       id-token: write # Required by projects that also sign with sigstore
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: 'temurin'
           java-version: ${{ inputs.java-version }}
@@ -188,10 +188,10 @@ jobs:
       packages: write # Required to deploy to GitHub Packages
       id-token: write # Required by projects that also sign with sigstore
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: 'temurin'
           java-version: ${{ inputs.java-version }}

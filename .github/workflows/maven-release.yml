@@ -239,6 +239,8 @@ jobs:
           $SHA256
           \`\`\`
           Built with \`-Dproject.build.outputTimestamp=$BUILD_TIMESTAMP\`.
+
+          To verify the [attestation]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/attestations) of a jar, run \`gh attestation verify <jar> --repo $GITHUB_REPOSITORY --signer-repo cryptomator/workflows\`.
           EOF
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes --notes-file "$RUNNER_TEMP/notes.md"
